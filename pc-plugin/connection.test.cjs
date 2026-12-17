@@ -9,7 +9,7 @@ const vm = require('node:vm');
 const zlib = require('node:zlib');
 const { once } = require('node:events');
 const os = require('node:os');
-const {execFileSync} = require('node:child_process');
+const {execFileSync, spawn} = require('node:child_process');
 
 function bridge() {
   const file = path.join(__dirname, 'bridge/dsh-phone-proxy.cjs');
@@ -246,4 +246,41 @@ test('reinstall replaces plugin files without nesting directories', {
     fs.readFileSync(path.join(__dirname, 'lib/index.js'), 'utf8'));
   assert.equal(fs.existsSync(path.join(destination, 'lib/lib')), false);
   assert.equal(fs.existsSync(path.join(destination, 'bridge/bridge')), false);
+});
+
+test('port discovery includes CLI-started dsh web', {
+  skip: process.platform !== 'win32', timeout: 20000
+}, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh port discovery-'));
+  const binDir = path.join(root, '@deepseek-ai', 'dsh', 'lib');
+  fs.mkdirSync(binDir, {recursive: true});
+  const bin = path.join(binDir, 'bin.js');
+  fs.writeFileSync(bin, [
+    "const net = require('node:net');",
+    "const server = net.createServer(() => {});",
+    "server.listen(0, '127.0.0.1', () => console.log(server.address().port));",
+  ].join('\n'));
+  const child = spawn(process.execPath, [bin, 'web'], {windowsHide: true, stdio: ['ignore', 'pipe', 'ignore']});
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill();
+      await Promise.race([once(child, 'exit'), new Promise(resolve => setTimeout(resolve, 2000))]);
+    }
+    fs.rmSync(root, {recursive: true, force: true});
+  });
+  const port = await new Promise((resolve, reject) => {
+    let output = '';
+    const timer = setTimeout(() => reject(new Error('timed out waiting for fake dsh web')), 5000);
+    child.stdout.on('data', chunk => {
+      output += chunk;
+      const match = /(\d+)/.exec(output);
+      if (match) { clearTimeout(timer); resolve(Number(match[1])); }
+    });
+    child.once('exit', code => { clearTimeout(timer); reject(new Error(`fake dsh web exited with ${code}`)); });
+  });
+  const output = execFileSync('powershell.exe', [
+    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'bridge/find-app-port.ps1')
+  ], {encoding: 'utf8', timeout: 10000});
+  const ports = output.trim().split(/\s+/).map(Number).filter(Number.isFinite);
+  assert.ok(ports.includes(port), `expected port ${port}, got: ${output.trim()}`);
 });
