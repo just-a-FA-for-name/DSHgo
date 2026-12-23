@@ -31,6 +31,7 @@ const CLI_LOG = process.env.DSH_PHONE_CLI_LOG || require('path').join(require('o
 const COOKIE_ATTRS = '; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax';
 let appPort = Number(process.argv[2]) || null;
 const { createUploads } = require('./resumable-upload.cjs');
+const { watchTailnetListener } = require('./tailnet-listener.cjs');
 const uploads = createUploads({ getPort: () => appPort, rewriteHeaders });
 const transportScript = fs.readFileSync(path.join(__dirname, 'transport.js'));
 
@@ -558,28 +559,19 @@ http
 
 // Tailnet listener: the phone's local forwarder connects here (plain TCP inside
 // WireGuard) to reach loopback-only services like the inspector channel.
-try {
-  const os = require('os');
-  const ifs = os.networkInterfaces();
-  let tailIp = null;
-  for (const name of Object.keys(ifs)) {
-    for (const ni of ifs[name] || []) {
-      if (ni.family === 'IPv4' && ni.address.startsWith('100.')) { tailIp = ni.address; break; }
-    }
-    if (tailIp) break;
-  }
-  if (tailIp) {
+// DSH can start before Tailscale's interface exists, so keep checking instead of
+// scanning interfaces once.
+watchTailnetListener({
+  createListener(ip) {
     const tail = http.createServer(handlePhoneRequest).on('upgrade', handlePhoneUpgrade);
-    tail.on('error', (e) => console.error('tail listener:', e.message));
     tail.requestTimeout = 0;
     tail.keepAliveTimeout = 65000;
-    tail.listen(LISTEN_PORT, tailIp, () => {
-      console.log(`dsh phone proxy: tailnet listener ${tailIp}:${LISTEN_PORT}`);
+    tail.listen(LISTEN_PORT, ip, () => {
+      console.log(`dsh phone proxy: tailnet listener ${ip}:${LISTEN_PORT}`);
     });
-  }
-} catch (e) {
-  console.error('tail listener setup:', e.message);
-}
+    return tail;
+  },
+}).start();
 
 // Pick the right web root up front (the process may host several).
 discoverAppPort().then((port) => console.log('dsh phone proxy: app port ' + port));
